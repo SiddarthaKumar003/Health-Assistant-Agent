@@ -1,179 +1,132 @@
+import logging
 import os
-import httpx
+from math import asin, cos, radians, sin, sqrt
+from typing import Dict, Optional
 
+import httpx
 from dotenv import load_dotenv
-from langchain_core.tools import tool
 
 load_dotenv()
 
-GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY")
+logger = logging.getLogger(__name__)
 
-PLACES_URL = "https://places.googleapis.com/v1/places:searchNearby"
+PLACES_URL = "https://places.googleapis.com/v1/places:searchText"
+SEARCH_RADIUS_METERS = 10000.0
+MAX_RESULTS = 6
+
+FIELDS = ",".join(
+    "places." + field
+    for field in (
+        "displayName",
+        "formattedAddress",
+        "location",
+        "googleMapsUri",
+        "websiteUri",
+        "nationalPhoneNumber",
+        "currentOpeningHours.openNow",
+        "rating",
+        "userRatingCount",
+    )
+)
 
 
-@tool
-def find_nearby_doctors(
-    latitude: float,
-    longitude: float,
-    radius_meters: int = 5000,
-    specialty: str = "doctor",
-) -> str:
+def _distance_km(lat1, lon1, lat2, lon2) -> float:
+    lat1, lon1, lat2, lon2 = map(radians, (lat1, lon1, lat2, lon2))
+    a = (
+        sin((lat2 - lat1) / 2) ** 2
+        + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
+    )
+    return 2 * 6371 * asin(sqrt(a))
+
+
+def search_doctors(
+    specialty: str,
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
+    location: str = "",
+    prefer_text: bool = False,
+) -> Dict:
     """
-    Find nearby healthcare providers using the user's approximate
-    latitude and longitude.
+    Find real healthcare providers through Google Places.
 
-    Use this when the user asks for nearby doctors, clinics,
-    hospitals, or healthcare providers.
+    Uses coordinates when available, otherwise a typed city or area.
+    Only the specialty and location are sent to Google, never the symptoms.
+
+    status is one of: ok, empty, needs_location, not_configured, error
     """
 
-    if not GOOGLE_MAPS_API_KEY:
-        return (
-            "Doctor finder is not configured. "
-            "GOOGLE_MAPS_API_KEY is missing."
-        )
+    def outcome(status, results=()):
+        return {
+            "status": status,
+            "specialty": specialty,
+            "results": list(results),
+        }
 
-    radius_meters = max(500, min(radius_meters, 50000))
+    has_coordinates = latitude is not None and longitude is not None
+    use_coordinates = has_coordinates and not (prefer_text and location)
 
-    # Google Places types supported for healthcare searches.
-    if specialty.lower() == "hospital":
-        included_types = ["hospital"]
-    elif specialty.lower() == "clinic":
-        included_types = ["medical_clinic"]
-    else:
-        included_types = ["doctor"]
+    if not use_coordinates and not location:
+        return outcome("needs_location")
 
-    headers = {
-        "Content-Type": "application/json",
-        "X-Goog-Api-Key": GOOGLE_MAPS_API_KEY,
-        "X-Goog-FieldMask": (
-            "places.id,"
-            "places.displayName,"
-            "places.formattedAddress,"
-            "places.location,"
-            "places.primaryType,"
-            "places.googleMapsUri,"
-            "places.nationalPhoneNumber,"
-            "places.currentOpeningHours,"
-            "places.rating,"
-            "places.userRatingCount"
-        ),
-    }
+    api_key = os.getenv("GOOGLE_MAPS_API_KEY")
+    if not api_key:
+        return outcome("not_configured")
 
-    payload = {
-        "includedTypes": included_types,
-        "maxResultCount": 10,
-        "rankPreference": "DISTANCE",
-        "locationRestriction": {
+    payload = {"textQuery": specialty, "pageSize": MAX_RESULTS}
+    if use_coordinates:
+        payload["rankPreference"] = "DISTANCE"
+        payload["locationBias"] = {
             "circle": {
-                "center": {
-                    "latitude": latitude,
-                    "longitude": longitude,
-                },
-                "radius": float(radius_meters),
+                "center": {"latitude": latitude, "longitude": longitude},
+                "radius": SEARCH_RADIUS_METERS,
             }
-        },
-    }
+        }
+    else:
+        payload["textQuery"] = f"{specialty} in {location}"
 
     try:
         response = httpx.post(
             PLACES_URL,
-            headers=headers,
+            headers={"X-Goog-Api-Key": api_key, "X-Goog-FieldMask": FIELDS},
             json=payload,
             timeout=10,
         )
-
         response.raise_for_status()
-
-        data = response.json()
-        places = data.get("places", [])
-
-        if not places:
-            return (
-                "I couldn't find healthcare providers matching "
-                "that search near the provided location."
-            )
-
-        results = []
-
-        for index, place in enumerate(places, start=1):
-            name = place.get(
-                "displayName",
-                {}
-            ).get("text", "Unknown provider")
-
-            address = place.get(
-                "formattedAddress",
-                "Address unavailable",
-            )
-
-            phone = place.get(
-                "nationalPhoneNumber",
-                "Phone unavailable",
-            )
-
-            rating = place.get("rating")
-            reviews = place.get("userRatingCount")
-
-            maps_url = place.get(
-                "googleMapsUri",
-                "",
-            )
-
-            opening_hours = place.get(
-                "currentOpeningHours",
-                {}
-            )
-
-            open_now = opening_hours.get(
-                "openNow"
-            )
-
-            result = (
-                f"{index}. {name}\n"
-                f"Address: {address}\n"
-                f"Phone: {phone}\n"
-            )
-
-            if rating is not None:
-                result += f"Rating: {rating}"
-
-                if reviews is not None:
-                    result += f" ({reviews} reviews)"
-
-                result += "\n"
-
-            if open_now is not None:
-                result += (
-                    f"Open now: "
-                    f"{'Yes' if open_now else 'No'}\n"
-                )
-
-            if maps_url:
-                result += f"Google Maps: {maps_url}\n"
-
-            results.append(result)
-
-        return (
-            "Nearby healthcare providers found. "
-            "These are directory/search results and should "
-            "not be interpreted as medical recommendations.\n\n"
-            + "\n".join(results)
-        )
-
+        places = response.json().get("places", [])
     except httpx.HTTPStatusError as exc:
-        return (
-            "The nearby healthcare search failed because the "
-            f"Maps service returned HTTP {exc.response.status_code}."
+        logger.warning(
+            "Google Places returned HTTP %s: %s",
+            exc.response.status_code,
+            exc.response.text[:500],
+        )
+        return outcome("error")
+    except (httpx.RequestError, ValueError) as exc:
+        logger.warning("Google Places request failed: %s", type(exc).__name__)
+        return outcome("error")
+
+    results = []
+    for place in places:
+        point = place.get("location", {})
+        distance = None
+        if use_coordinates and "latitude" in point and "longitude" in point:
+            distance = round(
+                _distance_km(
+                    latitude, longitude, point["latitude"], point["longitude"]
+                ),
+                1,
+            )
+        results.append(
+            {
+                "name": place.get("displayName", {}).get("text", "Unnamed"),
+                "address": place.get("formattedAddress"),
+                "phone": place.get("nationalPhoneNumber"),
+                "website": place.get("websiteUri"),
+                "maps_url": place.get("googleMapsUri"),
+                "rating": place.get("rating"),
+                "reviews": place.get("userRatingCount"),
+                "open_now": place.get("currentOpeningHours", {}).get("openNow"),
+                "distance_km": distance,
+            }
         )
 
-    except httpx.RequestError:
-        return (
-            "I couldn't connect to the nearby healthcare "
-            "search service right now."
-        )
-
-    except Exception:
-        return (
-            "An unexpected error occurred while searching "
-            "for nearby healthcare providers."
-        )
+    return outcome("ok" if results else "empty", results)

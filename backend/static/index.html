@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HealthMate</title>
+<style>
+  :root { color-scheme: light dark;
+    --bg: light-dark(#f4f7f6, #121716); --card: light-dark(#fff, #1c2422);
+    --text: light-dark(#17211f, #e6eeec); --muted: light-dark(#576561, #9baca7);
+    --line: light-dark(#d9e2df, #2f3b38); --accent: light-dark(#0b6e5f, #5fd0bb);
+    --on-accent: light-dark(#fff, #08211c);
+    --alert: light-dark(#b3261e, #ff9d94); --alert-bg: light-dark(#fdecea, #3a1b19); }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: flex; flex-direction: column;
+    background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  header, main, footer { width: 100%; max-width: 760px; margin: 0 auto; padding: 14px 16px; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 15px; margin: 16px 0 6px; }
+  main { flex: 1; overflow-y: auto; }
+  p { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  ul { margin: 0; padding-left: 20px; }
+  .msg { margin-bottom: 14px; padding: 14px 16px; border-radius: 12px;
+    background: var(--card); border: 1px solid var(--line); }
+  .user { margin-left: auto; width: fit-content; max-width: 85%;
+    background: var(--accent); color: var(--on-accent); border: 0; }
+  .user p { margin: 0; }
+  .emergency { background: var(--alert-bg); border-color: var(--alert); }
+  .muted { color: var(--muted); font-size: 14px; }
+  .item { padding: 10px 0; border-top: 1px solid var(--line); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, .btn { font: inherit; font-size: 15px; padding: 8px 14px; border-radius: 8px;
+    border: 1px solid var(--accent); background: transparent; color: var(--accent);
+    cursor: pointer; text-decoration: none; }
+  .primary { background: var(--accent); color: var(--on-accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  input, textarea { font: inherit; padding: 9px 12px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); min-width: 0; }
+  footer form { display: flex; gap: 8px; align-items: flex-end; }
+  textarea { flex: 1; resize: none; }
+  footer p { margin: 8px 0 0; font-size: 13px; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>HealthMate</h1>
+  <div class="row">
+    <span id="place" class="muted">Location not set</span>
+    <button id="locate" type="button">Use my location</button>
+  </div>
+</header>
+<main id="chat" aria-live="polite">
+  <div class="msg"><p>Describe your symptoms: what you feel, since when, and how strong it is. I'll suggest what it could be and show doctors near you.</p></div>
+</main>
+<footer>
+  <form id="form">
+    <textarea id="input" rows="2" maxlength="2000" required aria-label="Describe your symptoms"
+      placeholder="Example: sore throat and mild fever for 2 days"></textarea>
+    <button id="send" class="primary">Send</button>
+  </form>
+  <p class="muted">General information, not a diagnosis. In an emergency, call your local emergency number.</p>
+</footer>
+<script>
+const $ = id => document.getElementById(id);
+const chat = $("chat"), input = $("input"), send = $("send");
+let place = {};
+let history = [];
+
+// Text is always set with textContent, so replies can never inject HTML.
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function addMessage(className = "") {
+  const box = el("div", "", "msg " + className);
+  chat.append(box);
+  return box;
+}
+function addList(box, title, items) {
+  if (!items.length) return;
+  const list = el("ul");
+  items.forEach(item => list.append(el("li", item)));
+  box.append(el("h2", title), list);
+}
+function link(text, url, primary) {
+  const a = el("a", text, "btn" + (primary ? " primary" : ""));
+  a.href = url;
+  if (!url.startsWith("tel:")) { a.target = "_blank"; a.rel = "noopener noreferrer"; }
+  return a;
+}
+async function post(path, body) {
+  const response = await fetch(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(
+    typeof data.detail === "string" ? data.detail : "Something went wrong. Please try again.");
+  return data;
+}
+
+function getLocation() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject();
+    navigator.geolocation.getCurrentPosition(position => {
+      place = { latitude: position.coords.latitude, longitude: position.coords.longitude };
+      $("place").textContent = "Using your location";
+      resolve();
+    }, reject, { timeout: 15000, maximumAge: 600000 });
+  });
+}
+$("locate").onclick = () => {
+  $("place").textContent = "Finding you…";
+  getLocation().catch(() => {
+    $("place").textContent = "Location blocked. Type your city in the chat.";
+  });
+};
+
+function renderDoctors(box, doctors) {
+  box.replaceChildren(el("h2", doctors.specialty === "hospital"
+    ? "Nearby hospitals" : "Book a doctor: " + doctors.specialty));
+
+  if (doctors.status === "needs_location") return askLocation(box, doctors.specialty);
+  const problems = {
+    empty: "No results found there. Try another area.",
+    not_configured: "Doctor search is not set up. Add GOOGLE_MAPS_API_KEY to the .env file.",
+    error: "Doctor search is not working right now. Please try again later."
+  };
+  if (problems[doctors.status]) {
+    box.append(el("p", problems[doctors.status], "muted"));
+    if (doctors.status === "empty") askLocation(box, doctors.specialty);
+    return;
+  }
+  for (const doctor of doctors.results) {
+    const item = el("div", "", "item");
+    const facts = [];
+    if (doctor.distance_km !== null) facts.push(doctor.distance_km + " km away");
+    if (doctor.rating) facts.push("★ " + doctor.rating + " (" + (doctor.reviews || 0) + ")");
+    if (doctor.open_now !== null) facts.push(doctor.open_now ? "Open now" : "Closed now");
+    item.append(el("strong", doctor.name), el("p", doctor.address || "Address not listed"));
+    if (facts.length) item.append(el("p", facts.join(" · "), "muted"));
+    const actions = el("div", "", "row");
+    if (doctor.phone) actions.append(
+      link("Call to book: " + doctor.phone, "tel:" + doctor.phone.replace(/[^\d+]/g, ""), true));
+    if (/^https?:/.test(doctor.website || "")) actions.append(link("Website", doctor.website));
+    if (/^https?:/.test(doctor.maps_url || "")) actions.append(link("Open in Maps", doctor.maps_url));
+    item.append(actions);
+    box.append(item);
+  }
+  box.append(el("p", "Results from Google Maps, not a medical recommendation. Confirm the appointment with the clinic.", "muted"));
+}
+
+function askLocation(box, specialty) {
+  const form = el("form", "", "row"), city = el("input"), status = el("p", "", "muted");
+  city.placeholder = "City or area";
+  city.setAttribute("aria-label", "City or area");
+  city.required = true;
+  const search = el("button", "Search", "primary"), near = el("button", "Use my location");
+  near.type = "button";
+  const run = async () => {
+    search.disabled = near.disabled = true;
+    status.textContent = "Searching…";
+    try { renderDoctors(box, await post("/doctors", { specialty, ...place })); }
+    catch (error) {
+      status.textContent = error.message;
+      search.disabled = near.disabled = false;
+    }
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    place = { location: city.value.trim() };
+    $("place").textContent = place.location;
+    run();
+  };
+  near.onclick = () => {
+    status.textContent = "Finding you…";
+    getLocation().then(run, () => { status.textContent = "Location is blocked. Type your city instead."; });
+  };
+  form.append(city, search, near);
+  box.append(el("p", "Where should I look?"), form, status);
+}
+
+function renderAnswer(box, data) {
+  const a = data.analysis;
+  box.replaceChildren();
+  if (a.urgency === "emergency") box.classList.add("emergency");
+  box.append(el("p", a.reply));
+  if (a.urgency === "urgent") box.append(el("p", "Try to see a doctor today."));
+  if (a.possible_conditions.length) {
+    box.append(el("h2", "What it could be"));
+    for (const c of a.possible_conditions) {
+      const item = el("div", "", "item");
+      item.append(el("strong", c.name), el("span", "  " + c.likelihood, "muted"), el("p", c.reason));
+      box.append(item);
+    }
+  }
+  addList(box, "What you can do now", a.self_care);
+  addList(box, "Get urgent care if", a.warning_signs);
+  addList(box, "Tell me more", a.follow_up_questions);
+  if (data.doctors) {
+    const section = el("div");
+    box.append(section);
+    renderDoctors(section, data.doctors);
+  }
+}
+
+$("form").onsubmit = async event => {
+  event.preventDefault();
+  const message = input.value.trim();
+  if (!message || send.disabled) return;
+  input.value = "";
+  send.disabled = true;
+  addMessage("user").append(el("p", message));
+  const box = addMessage();
+  box.append(el("p", "Checking your symptoms…", "muted"));
+  box.scrollIntoView({ block: "end" });
+  try {
+    const data = await post("/chat", { message, history, ...place });
+    renderAnswer(box, data);
+    const a = data.analysis;
+    const summary = [a.reply, ...a.possible_conditions.map(c => c.name), ...a.follow_up_questions].join("\n");
+    history = [...history, { role: "user", content: message },
+      { role: "assistant", content: summary.slice(0, 4000) }].slice(-10);
+  } catch (error) {
+    box.replaceChildren(el("p", error.message));
+    input.value = message;
+  }
+  send.disabled = false;
+  box.scrollIntoView({ block: "start" });
+  input.focus();
+};
+input.onkeydown = event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("form").requestSubmit();
+  }
+};
+</script>
+</body>
+</html>

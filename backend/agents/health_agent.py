@@ -1,287 +1,138 @@
-# import os
-# from typing import Annotated, TypedDict
+"""
+HealthMate agent flow:
 
-# from dotenv import load_dotenv
+    safety_gateway --emergency--> emergency_response --+
+          |                                            +--> doctors --> END
+          +--------normal-------> symptom_analysis ----+
 
-# from langchain_groq import ChatGroq
-# from langchain_core.messages import AnyMessage
-# from langgraph.graph.message import add_messages
+There is at most one model call per message.
+"""
+from typing import Annotated, Dict, List, Optional, TypedDict
 
-
-# load_dotenv()
-
-
-# class HealthState(TypedDict):
-#     messages: Annotated[list[AnyMessage], add_messages]
-
-
-# llm = ChatGroq(
-#     model="openai/gpt-oss-120b",
-#     temperature=0
-# )
-
-# from backend.tools.medical_tools import (
-#     emergency_check,
-#     symptom_information,
-#     medical_information,
-# )
-
-
-# tools = [
-#     emergency_check,
-#     symptom_information,
-#     medical_information,
-# ]
-
-# llm_with_tools = llm.bind_tools(tools)
-
-# from langchain_core.messages import SystemMessage
-
-
-# SYSTEM_PROMPT = """
-# You are HealthMate, a health information assistant.
-
-# Your role is to provide general health information and help users
-# understand health-related topics.
-
-# IMPORTANT SAFETY RULES:
-
-# 1. Do not claim to diagnose a disease.
-# 2. Do not prescribe medication.
-# 3. Do not tell users to start, stop, or change prescription medication.
-# 4. Do not present uncertain information as a medical fact.
-# 5. If the user describes a potential emergency, prioritize urgent
-#    professional medical evaluation.
-# 6. Ask relevant follow-up questions when necessary.
-# 7. Clearly communicate uncertainty.
-# 8. Encourage professional medical evaluation when appropriate.
-
-# You have access to health information tools. Use them when useful.
-# """
-
-
-# def health_agent(state: HealthState):
-
-#     messages = [
-#         SystemMessage(content=SYSTEM_PROMPT),
-#         *state["messages"]
-#     ]
-
-#     response = llm_with_tools.invoke(messages)
-
-#     return {
-#         "messages": [response]
-#     }
-
-#     from langgraph.prebuilt import ToolNode
-
-
-# tool_node = ToolNode(tools)
-
-# from langgraph.graph import END
-
-
-# def should_continue(state: HealthState):
-
-#     last_message = state["messages"][-1]
-
-#     if getattr(last_message, "tool_calls", None):
-#         return "tools"
-
-#     return END
-
-# from langgraph.graph import StateGraph, START
-
-# builder = StateGraph(HealthState)
-
-# builder.add_node("health_agent", health_agent)
-# builder.add_node("tools", tool_node)
-
-# builder.add_edge(START, "health_agent")
-
-# builder.add_conditional_edges(
-#     "health_agent",
-#     should_continue,
-#     {
-#         "tools": "tools",
-#         END: END,
-#     }
-# )
-
-# builder.add_edge("tools", "health_agent")
-
-# health_graph = builder.compile()
-
-# def ask_health_agent(message: str):
-
-#     result = health_graph.invoke(
-#         {
-#             "messages": [
-#                 {
-#                     "role": "user",
-#                     "content": message
-#                 }
-#             ]
-#         }
-#     )
-
-#     return result["messages"][-1].content
-import os
-from typing import Annotated, TypedDict
-
-from dotenv import load_dotenv
-
-from langchain_groq import ChatGroq
-from langchain_core.messages import AnyMessage, SystemMessage
-from langchain_core.tools import tool
-from langgraph.graph import StateGraph, START, END
+from langchain_core.messages import AnyMessage
+from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.prebuilt import ToolNode
-from backend.tools.doctor_finder import find_nearby_doctors
 
-from backend.tools.medical_tools import (
-    emergency_check,
-    symptom_information,
-    medical_information,
+from backend.agents.symptom_analyzer import analyze_symptoms
+from backend.tools.doctor_finder import search_doctors
+from backend.tools.safety_gateway import assess_safety
+
+EMERGENCY_REPLY = (
+    "This could be an emergency. Please call your local emergency number now "
+    "(112 in India and Europe, 911 in the US) or go to the nearest hospital. "
+    "Do not wait for an online answer, and do not drive yourself."
+)
+
+CRISIS_REPLY = (
+    "I'm really sorry you're going through this. You deserve support right "
+    "now. If you might act on these thoughts, call your local emergency number "
+    "(112 in India and Europe, 911 in the US) or go to the nearest hospital. "
+    "You can also call a crisis line: 14416 (Tele-MANAS) in India, or 988 in "
+    "the US. If you can, stay with someone you trust."
 )
 
 
-load_dotenv()
-
-from typing import Optional
 class HealthState(TypedDict):
-    messages: Annotated[list[AnyMessage], add_messages]
+    messages: Annotated[List[AnyMessage], add_messages]
     latitude: Optional[float]
     longitude: Optional[float]
+    location: str
+    risk_level: str
+    analysis: Dict
+    doctors: Optional[Dict]
 
 
-llm = ChatGroq(
-    model="openai/gpt-oss-120b",
-    temperature=0
-)
+def safety_gateway(state: HealthState):
+    risk_level, _ = assess_safety(state["messages"][-1].content)
+    return {"risk_level": risk_level}
 
 
-tools = [
-    emergency_check,
-    symptom_information,
-    medical_information,
-    find_nearby_doctors,
-]
-
-
-llm_with_tools = llm.bind_tools(tools)
-
-
-SYSTEM_PROMPT = """
-You are HealthMate, a health information assistant.
-
-Your role is to provide general health information and help users
-understand health-related topics.
-
-IMPORTANT SAFETY RULES:
-
-1. Do not claim to diagnose a disease.
-2. Do not prescribe medication.
-3. Do not tell users to start, stop, or change prescription medication.
-4. Do not present uncertain information as a medical fact.
-5. If the user describes a potential emergency, prioritize urgent
-   professional medical evaluation.
-6. Ask relevant follow-up questions when necessary.
-7. Clearly communicate uncertainty.
-8. Encourage professional medical evaluation when appropriate.
-
-NEARBY HEALTHCARE RULES:
-
-9. If the user explicitly asks for a nearby doctor, clinic,
-   hospital, or healthcare provider, use the find_nearby_doctors tool
-   when latitude and longitude are available.
-
-10. Never invent a doctor's name, address, phone number, distance,
-    rating, opening hours, or Maps link.
-
-11. If location information is unavailable, tell the user that
-    location permission is required to find nearby providers.
-
-12. Nearby provider search results are directory information.
-    Do not describe a provider as medically superior based only
-    on rating, distance, or search ranking.
-
-13. If the situation appears to be an emergency, do not delay
-    emergency guidance while searching for routine healthcare.
-
-You have access to health information tools. Use them when useful.
-"""
-
-
-def health_agent(state: HealthState):
-
-    messages = [
-        SystemMessage(content=SYSTEM_PROMPT),
-        *state["messages"]
-    ]
-
-    response = llm_with_tools.invoke(messages)
-
+def emergency_response(state: HealthState):
+    crisis = state["risk_level"] == "crisis"
     return {
-        "messages": [response]
+        "analysis": {
+            "reply": CRISIS_REPLY if crisis else EMERGENCY_REPLY,
+            "possible_conditions": [],
+            "self_care": [],
+            "warning_signs": [],
+            "follow_up_questions": [],
+            "urgency": "emergency",
+            "specialist": "hospital",
+            "show_doctors": True,
+            "location": "",
+        }
     }
 
 
-tool_node = ToolNode(tools)
+def symptom_analysis(state: HealthState):
+    analysis = analyze_symptoms(state["messages"])
+
+    if analysis["urgency"] == "emergency":
+        analysis["reply"] = EMERGENCY_REPLY + "\n\n" + analysis["reply"]
+        analysis["specialist"] = "hospital"
+        analysis["show_doctors"] = True
+        # Home remedies would only distract here.
+        analysis["self_care"] = []
+
+    return {"analysis": analysis}
 
 
-def should_continue(state: HealthState):
+def find_doctors(state: HealthState):
+    analysis = state["analysis"]
+    if not analysis["show_doctors"]:
+        return {"doctors": None}
 
-    last_message = state["messages"][-1]
-
-    if getattr(last_message, "tool_calls", None):
-        return "tools"
-
-    return END
+    return {
+        "doctors": search_doctors(
+            specialty=analysis["specialist"],
+            latitude=state.get("latitude"),
+            longitude=state.get("longitude"),
+            # A place named in the chat wins over the saved location.
+            location=analysis["location"] or state.get("location") or "",
+            prefer_text=bool(analysis["location"]),
+        )
+    }
 
 
 builder = StateGraph(HealthState)
+builder.add_node("safety_gateway", safety_gateway)
+builder.add_node("emergency_response", emergency_response)
+builder.add_node("symptom_analysis", symptom_analysis)
+builder.add_node("find_doctors", find_doctors)
 
-builder.add_node("health_agent", health_agent)
-builder.add_node("tools", tool_node)
-
-builder.add_edge(START, "health_agent")
-
+builder.add_edge(START, "safety_gateway")
 builder.add_conditional_edges(
-    "health_agent",
-    should_continue,
-    {
-        "tools": "tools",
-        END: END,
-    }
+    "safety_gateway",
+    lambda state: (
+        "symptom_analysis"
+        if state["risk_level"] == "normal"
+        else "emergency_response"
+    ),
+    ["symptom_analysis", "emergency_response"],
 )
-
-builder.add_edge("tools", "health_agent")
-
+builder.add_edge("emergency_response", "find_doctors")
+builder.add_edge("symptom_analysis", "find_doctors")
+builder.add_edge("find_doctors", END)
 
 health_graph = builder.compile()
-
-
-from typing import Optional
 
 
 def ask_health_agent(
     message: str,
     latitude: Optional[float] = None,
     longitude: Optional[float] = None,
-):
- 
+    location: str = "",
+    history: Optional[List[Dict]] = None,
+) -> Dict:
     result = health_graph.invoke(
         {
             "messages": [
-                {
-                    "role": "user",
-                    "content": message,
-                }
+                *(history or []),
+                {"role": "user", "content": message},
             ],
             "latitude": latitude,
             "longitude": longitude,
+            "location": location,
         }
     )
-
-    return result["messages"][-1].content
+    return {"analysis": result["analysis"], "doctors": result["doctors"]}
