@@ -14,6 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
 from backend.agents.symptom_analyzer import analyze_symptoms
+from backend.rag.knowledge_base import cited_sources, search_knowledge
 from backend.tools.doctor_finder import search_doctors
 from backend.tools.safety_gateway import assess_safety
 
@@ -60,12 +61,20 @@ def emergency_response(state: HealthState):
             "specialist": "hospital",
             "show_doctors": True,
             "location": "",
+            "sources": [],
         }
     }
 
 
 def symptom_analysis(state: HealthState):
-    analysis = analyze_symptoms(state["messages"])
+    # Search with the latest few user messages, so follow-ups keep context.
+    recent = [m.content for m in state["messages"][-5:] if m.type == "human"]
+    references = search_knowledge(" ".join(recent))
+
+    analysis = analyze_symptoms(state["messages"], references)
+    analysis["sources"] = cited_sources(
+        references, analysis.pop("sources_used")
+    )
 
     if analysis["urgency"] == "emergency":
         analysis["reply"] = EMERGENCY_REPLY + "\n\n" + analysis["reply"]

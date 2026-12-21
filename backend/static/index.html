@@ -40,6 +40,12 @@
   footer form { display: flex; gap: 8px; align-items: flex-end; }
   textarea { flex: 1; resize: none; }
   footer p { margin: 8px 0 0; font-size: 13px; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; }
+  th, td { text-align: left; padding: 7px 6px; border-top: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .flag { color: var(--alert); font-weight: 600; }
+  .sources a { color: var(--accent); }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>
 </head>
@@ -52,12 +58,14 @@
   </div>
 </header>
 <main id="chat" aria-live="polite">
-  <div class="msg"><p>Describe your symptoms: what you feel, since when, and how strong it is. I'll suggest what it could be and show doctors near you.</p></div>
+  <div class="msg"><p>Describe your symptoms: what you feel, since when, and how strong it is. I'll suggest what it could be and show doctors near you. You can also upload a lab report (PDF or photo) to have it explained.</p></div>
 </main>
 <footer>
   <form id="form">
     <textarea id="input" rows="2" maxlength="2000" required aria-label="Describe your symptoms"
       placeholder="Example: sore throat and mild fever for 2 days"></textarea>
+    <input id="file" class="sr" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,application/pdf,image/png,image/jpeg,image/webp,text/plain">
+    <button id="upload" type="button" title="Upload a lab report (PDF, JPG, PNG)">Report</button>
     <button id="send" class="primary">Send</button>
   </form>
   <p class="muted">General information, not a diagnosis. In an emergency, call your local emergency number.</p>
@@ -93,8 +101,10 @@ function link(text, url, primary) {
   return a;
 }
 async function post(path, body) {
+  const form = body instanceof FormData;
   const response = await fetch(path, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    method: "POST", body: form ? body : JSON.stringify(body),
+    headers: form ? {} : { "Content-Type": "application/json" }
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(
@@ -183,36 +193,121 @@ function askLocation(box, specialty) {
   box.append(el("p", "Where should I look?"), form, status);
 }
 
-function renderAnswer(box, data) {
-  const a = data.analysis;
+function addConditions(box, conditions) {
+  if (!conditions.length) return;
+  box.append(el("h2", "What it could be"));
+  for (const c of conditions) {
+    const item = el("div", "", "item");
+    item.append(el("strong", c.name), el("span", "  " + c.likelihood, "muted"), el("p", c.reason));
+    box.append(item);
+  }
+}
+function addSources(box, sources) {
+  if (!sources || !sources.length) return;
+  const list = el("ul", "", "sources");
+  for (const s of sources) {
+    const li = el("li");
+    if (/^https:/.test(s.url || "")) li.append(link(s.title, s.url));
+    else li.append(el("span", s.title));
+    li.append(el("span", " · " + s.source, "muted"));
+    list.append(li);
+  }
+  box.append(el("h2", "Sources"), list);
+  list.querySelectorAll("a").forEach(a => a.className = "");
+}
+function addDoctors(box, data) {
+  if (!data.doctors) return;
+  const section = el("div");
+  box.append(section);
+  renderDoctors(section, data.doctors);
+}
+function startAnswer(box, a, text) {
   box.replaceChildren();
   if (a.urgency === "emergency") box.classList.add("emergency");
-  box.append(el("p", a.reply));
-  if (a.urgency === "urgent") box.append(el("p", "Try to see a doctor today."));
-  if (a.possible_conditions.length) {
-    box.append(el("h2", "What it could be"));
-    for (const c of a.possible_conditions) {
-      const item = el("div", "", "item");
-      item.append(el("strong", c.name), el("span", "  " + c.likelihood, "muted"), el("p", c.reason));
-      box.append(item);
-    }
-  }
+  box.append(el("p", text));
+  if (a.urgency === "urgent") box.append(el("p", "Try to see a doctor soon."));
+}
+
+function renderAnswer(box, data) {
+  const a = data.analysis;
+  startAnswer(box, a, a.reply);
+  addConditions(box, a.possible_conditions);
   addList(box, "What you can do now", a.self_care);
   addList(box, "Get urgent care if", a.warning_signs);
   addList(box, "Tell me more", a.follow_up_questions);
-  if (data.doctors) {
-    const section = el("div");
-    box.append(section);
-    renderDoctors(section, data.doctors);
-  }
+  addSources(box, a.sources);
+  addDoctors(box, data);
 }
+
+const STATUS = { high: "High", low: "Low", abnormal: "Abnormal", unclear: "No range", normal: "Normal" };
+function renderReport(box, data) {
+  const a = data.analysis;
+  startAnswer(box, a, a.summary);
+  const table = el("table"), head = el("tr");
+  ["Test", "Result", "Normal range", ""].forEach(t => head.append(el("th", t)));
+  table.append(head);
+  for (const f of a.findings) {
+    const row = el("tr");
+    row.append(el("td", f.test), el("td", (f.value + " " + f.unit).trim()),
+      el("td", f.reference_range || "–"),
+      el("td", STATUS[f.status], f.status === "normal" || f.status === "unclear" ? "muted" : "flag"));
+    table.append(row);
+  }
+  box.append(el("h2", a.report_type ? "Results: " + a.report_type : "Results"), table);
+  if (a.notes.length) {
+    box.append(el("h2", "What the results mean"));
+    for (const n of a.notes) {
+      const item = el("div", "", "item");
+      item.append(el("strong", n.test), el("p", n.meaning));
+      box.append(item);
+    }
+  }
+  addConditions(box, a.possible_conditions);
+  addList(box, "Ask your doctor", a.questions_for_doctor);
+  addSources(box, a.sources);
+  box.append(el("p", "Your file was read but not saved. Only a doctor can interpret results together with your symptoms and history.", "muted"));
+  addDoctors(box, data);
+}
+
+function remember(userText, assistantText) {
+  history = [...history, { role: "user", content: userText.slice(0, 4000) },
+    { role: "assistant", content: assistantText.slice(0, 4000) }].slice(-10);
+}
+
+$("upload").onclick = () => $("file").click();
+$("file").onchange = async () => {
+  const file = $("file").files[0];
+  $("file").value = "";
+  if (!file || send.disabled) return;
+  if (file.size > 8 * 1024 * 1024) { addMessage().append(el("p", "The file is larger than 8 MB.")); return; }
+  send.disabled = $("upload").disabled = true;
+  addMessage("user").append(el("p", "Uploaded report: " + file.name));
+  const box = addMessage();
+  box.append(el("p", "Reading your report… this takes a few seconds.", "muted"));
+  box.scrollIntoView({ block: "end" });
+  const body = new FormData();
+  body.append("file", file);
+  for (const [key, value] of Object.entries(place)) body.append(key, value);
+  try {
+    const data = await post("/report", body);
+    renderReport(box, data);
+    const a = data.analysis;
+    const results = a.findings.map(f => `${f.test}: ${f.value} ${f.unit} (range ${f.reference_range || "none"}, ${f.status})`);
+    remember("I uploaded my medical report. Please explain it.",
+      ["Report: " + a.report_type, ...results, "Summary: " + a.summary].join("\n"));
+  } catch (error) {
+    box.replaceChildren(el("p", error.message));
+  }
+  send.disabled = $("upload").disabled = false;
+  box.scrollIntoView({ block: "start" });
+};
 
 $("form").onsubmit = async event => {
   event.preventDefault();
   const message = input.value.trim();
   if (!message || send.disabled) return;
   input.value = "";
-  send.disabled = true;
+  send.disabled = $("upload").disabled = true;
   addMessage("user").append(el("p", message));
   const box = addMessage();
   box.append(el("p", "Checking your symptoms…", "muted"));
@@ -221,14 +316,12 @@ $("form").onsubmit = async event => {
     const data = await post("/chat", { message, history, ...place });
     renderAnswer(box, data);
     const a = data.analysis;
-    const summary = [a.reply, ...a.possible_conditions.map(c => c.name), ...a.follow_up_questions].join("\n");
-    history = [...history, { role: "user", content: message },
-      { role: "assistant", content: summary.slice(0, 4000) }].slice(-10);
+    remember(message, [a.reply, ...a.possible_conditions.map(c => c.name), ...a.follow_up_questions].join("\n"));
   } catch (error) {
     box.replaceChildren(el("p", error.message));
     input.value = message;
   }
-  send.disabled = false;
+  send.disabled = $("upload").disabled = false;
   box.scrollIntoView({ block: "start" });
   input.focus();
 };

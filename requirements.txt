@@ -7,3 +7,5 @@ langchain-groq
 langgraph
 pydantic
 httpx
+pypdf
+python-multipart

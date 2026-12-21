@@ -2,13 +2,15 @@ import logging
 from pathlib import Path
 from typing import List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from backend.agents.health_agent import ask_health_agent
+from backend.agents.report_analyzer import analyze_report
 from backend.agents.symptom_analyzer import Specialist
 from backend.tools.doctor_finder import search_doctors
+from backend.tools.report_reader import MAX_UPLOAD_BYTES, ReportError, read_report
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,38 @@ def chat(request: ChatRequest):
         )
 
     return {"response": result["analysis"]["reply"], **result}
+
+
+@app.post("/report")
+def report(
+    file: UploadFile = File(...),
+    latitude: Optional[float] = Form(default=None, ge=-90, le=90),
+    longitude: Optional[float] = Form(default=None, ge=-180, le=180),
+    location: str = Form(default="", max_length=200),
+):
+    """Explain an uploaded report. The file is read in memory, never saved."""
+    data = file.file.read(MAX_UPLOAD_BYTES + 1)
+    try:
+        analysis = analyze_report(read_report(data))
+    except ReportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.error("Report analysis failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="The report could not be analyzed right now. Please try "
+            "again.",
+        )
+
+    doctors = None
+    if analysis["show_doctors"]:
+        doctors = search_doctors(
+            specialty=analysis["specialist"],
+            latitude=latitude,
+            longitude=longitude,
+            location=location.strip(),
+        )
+    return {"response": analysis["summary"], "analysis": analysis, "doctors": doctors}
 
 
 @app.post("/doctors")
